@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+.env
+.env.local
+
+.venv/
+venv/
+
+# local task store (generated)
+data/*.json
+!data/.gitkeep
+
+.DS_Store
+.vscode/
+.idea/
