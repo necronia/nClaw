@@ -12,16 +12,21 @@ load_dotenv()
 
 @dataclass(frozen=True)
 class Config:
+    # --- Anthropic ---
     anthropic_api_key: str = os.environ.get("ANTHROPIC_API_KEY", "")
 
+    # --- Slack (Socket Mode) ---
     slack_bot_token: str = os.environ.get("SLACK_BOT_TOKEN", "")
     slack_app_token: str = os.environ.get("SLACK_APP_TOKEN", "")
 
-    email_address: str = os.environ.get("EMAIL_ADDRESS", "")
-    email_app_password: str = os.environ.get("EMAIL_APP_PASSWORD", "")
-    email_imap_host: str = os.environ.get("EMAIL_IMAP_HOST", "imap.gmail.com")
-    email_imap_port: int = int(os.environ.get("EMAIL_IMAP_PORT", "993"))
+    # --- Microsoft Graph (Outlook mail + calendar) ---
+    # App (client) ID from Azure Portal → App registrations.
+    ms_client_id: str = os.environ.get("MS_CLIENT_ID", "")
+    # Tenant ID for your company. Use "common" for multi-tenant/personal,
+    # "consumers" for outlook.com, or your org's tenant GUID for work accounts.
+    ms_tenant_id: str = os.environ.get("MS_TENANT_ID", "common")
 
+    # --- Local storage ---
     data_dir: str = os.environ.get("NCLAW_DATA_DIR", "./data")
 
 

@@ -10,8 +10,9 @@ build/
 .venv/
 venv/
 
-# local task store (generated)
+# local task store + MS token cache (generated, contain secrets)
 data/*.json
+data/*.bin
 !data/.gitkeep
 
 .DS_Store

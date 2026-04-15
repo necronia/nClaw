@@ -1,158 +1,213 @@
 """Custom tools exposed to the Claude agent via an in-process MCP server.
 
-Currently provides two tool groups:
-    - Email: list recent mail, read a specific message (IMAP/SSL).
-    - Tasks: add / list / complete / delete items in a local JSON store.
+Tool groups:
+    - Outlook mail: list / read / mark-read (Microsoft Graph)
+    - Outlook calendar: list upcoming / create event (Microsoft Graph)
+    - Tasks: add / list / complete / delete items in a local JSON store
 """
 
 from __future__ import annotations
 
-import email
-import email.header
-import imaplib
+import html
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from .config import config
+from .outlook import graph_get, graph_patch, graph_post
 
 
 # --------------------------------------------------------------------------- #
-# Email helpers
+# Small helpers
 # --------------------------------------------------------------------------- #
-
-
-def _decode(value: str | None) -> str:
-    if not value:
-        return ""
-    parts = email.header.decode_header(value)
-    out: list[str] = []
-    for text, enc in parts:
-        if isinstance(text, bytes):
-            out.append(text.decode(enc or "utf-8", errors="replace"))
-        else:
-            out.append(text)
-    return "".join(out)
-
-
-def _email_configured() -> bool:
-    return bool(config.email_address and config.email_app_password)
-
-
-def _imap_connect() -> imaplib.IMAP4_SSL:
-    m = imaplib.IMAP4_SSL(config.email_imap_host, config.email_imap_port)
-    m.login(config.email_address, config.email_app_password)
-    return m
 
 
 def _text_result(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}]}
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_html(s: str) -> str:
+    if not s:
+        return ""
+    return _WS_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", s))).strip()
+
+
+def _addr(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return ""
+    ea = entry.get("emailAddress") or {}
+    name, address = ea.get("name", ""), ea.get("address", "")
+    if name and address:
+        return f"{name} <{address}>"
+    return address or name
+
+
 # --------------------------------------------------------------------------- #
-# Email tools
+# Outlook mail
 # --------------------------------------------------------------------------- #
 
 
 @tool(
     "list_recent_emails",
-    "List recent emails from the user's inbox. Returns subject, sender, date, and an IMAP id.",
+    "List recent Outlook emails. Returns subject, sender, received time, read flag, preview, and id.",
     {"limit": int, "unread_only": bool},
 )
 async def list_recent_emails(args: dict[str, Any]) -> dict[str, Any]:
-    if not _email_configured():
-        return _text_result(
-            "Email is not configured. Set EMAIL_ADDRESS and EMAIL_APP_PASSWORD in .env."
-        )
-
     limit = int(args.get("limit", 10))
     unread_only = bool(args.get("unread_only", False))
+    params: dict[str, Any] = {
+        "$top": str(limit),
+        "$orderby": "receivedDateTime desc",
+        "$select": "id,subject,from,receivedDateTime,isRead,bodyPreview",
+    }
+    if unread_only:
+        params["$filter"] = "isRead eq false"
 
-    m = _imap_connect()
     try:
-        m.select("INBOX")
-        typ, data = m.search(None, "UNSEEN" if unread_only else "ALL")
-        if typ != "OK":
-            return _text_result("IMAP search failed.")
-        ids = data[0].split()[-limit:][::-1]  # newest first
+        data = await graph_get("/me/messages", params=params)
+    except Exception as exc:  # noqa: BLE001
+        return _text_result(f"Outlook fetch failed: {exc}. Have you run `nclaw-login`?")
 
-        items: list[dict[str, Any]] = []
-        for msg_id in ids:
-            typ, msg_data = m.fetch(msg_id, "(RFC822.HEADER)")
-            if typ != "OK" or not msg_data or not msg_data[0]:
-                continue
-            header_bytes = msg_data[0][1]
-            msg = email.message_from_bytes(header_bytes)
-            items.append(
-                {
-                    "id": msg_id.decode(),
-                    "subject": _decode(msg.get("Subject")),
-                    "from": _decode(msg.get("From")),
-                    "date": msg.get("Date", ""),
-                }
-            )
-        return _text_result(json.dumps(items, ensure_ascii=False, indent=2))
-    finally:
-        try:
-            m.close()
-        except Exception:
-            pass
-        m.logout()
+    items = []
+    for m in data.get("value", []):
+        items.append(
+            {
+                "id": m["id"],
+                "subject": m.get("subject", ""),
+                "from": _addr(m.get("from")),
+                "received": m.get("receivedDateTime", ""),
+                "unread": not m.get("isRead", True),
+                "preview": (m.get("bodyPreview", "") or "")[:200],
+            }
+        )
+    return _text_result(json.dumps(items, ensure_ascii=False, indent=2))
 
 
 @tool(
     "read_email",
-    "Read the full body of an email by its IMAP id (from list_recent_emails).",
+    "Read the full body of an Outlook email by its id (HTML is stripped to text).",
     {"id": str},
 )
 async def read_email(args: dict[str, Any]) -> dict[str, Any]:
-    if not _email_configured():
-        return _text_result("Email is not configured.")
-
-    msg_id = str(args["id"]).encode()
-    m = _imap_connect()
+    msg_id = str(args["id"])
     try:
-        m.select("INBOX")
-        typ, data = m.fetch(msg_id, "(RFC822)")
-        if typ != "OK" or not data or not data[0]:
-            return _text_result(f"Email {msg_id.decode()} not found.")
-        msg = email.message_from_bytes(data[0][1])
+        data = await graph_get(
+            f"/me/messages/{msg_id}",
+            params={"$select": "subject,from,toRecipients,receivedDateTime,body,isRead"},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _text_result(f"Outlook fetch failed: {exc}")
 
-        body_parts: list[str] = []
-        if msg.is_multipart():
-            for part in msg.walk():
-                ctype = part.get_content_type()
-                disp = str(part.get("Content-Disposition") or "")
-                if ctype == "text/plain" and "attachment" not in disp:
-                    payload = part.get_payload(decode=True) or b""
-                    charset = part.get_content_charset() or "utf-8"
-                    body_parts.append(payload.decode(charset, errors="replace"))
-        else:
-            payload = msg.get_payload(decode=True) or b""
-            charset = msg.get_content_charset() or "utf-8"
-            body_parts.append(payload.decode(charset, errors="replace"))
+    body = data.get("body") or {}
+    content = body.get("content", "") or ""
+    if body.get("contentType") == "html":
+        content = _strip_html(content)
 
-        out = {
-            "subject": _decode(msg.get("Subject")),
-            "from": _decode(msg.get("From")),
-            "to": _decode(msg.get("To")),
-            "date": msg.get("Date", ""),
-            "body": ("\n".join(body_parts))[:8000],
-        }
-        return _text_result(json.dumps(out, ensure_ascii=False, indent=2))
-    finally:
-        try:
-            m.close()
-        except Exception:
-            pass
-        m.logout()
+    to_list = ", ".join(_addr(r) for r in data.get("toRecipients", []))
+    out = {
+        "subject": data.get("subject", ""),
+        "from": _addr(data.get("from")),
+        "to": to_list,
+        "received": data.get("receivedDateTime", ""),
+        "unread": not data.get("isRead", True),
+        "body": content[:8000],
+    }
+    return _text_result(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+@tool(
+    "mark_email_read",
+    "Mark an Outlook email as read by id.",
+    {"id": str},
+)
+async def mark_email_read(args: dict[str, Any]) -> dict[str, Any]:
+    msg_id = str(args["id"])
+    try:
+        await graph_patch(f"/me/messages/{msg_id}", {"isRead": True})
+    except Exception as exc:  # noqa: BLE001
+        return _text_result(f"Failed to update email: {exc}")
+    return _text_result(f"Marked email {msg_id} as read.")
 
 
 # --------------------------------------------------------------------------- #
-# Task tools (local JSON store)
+# Outlook calendar
+# --------------------------------------------------------------------------- #
+
+
+@tool(
+    "list_upcoming_events",
+    "List calendar events between now and N days ahead (default 7).",
+    {"days": int},
+)
+async def list_upcoming_events(args: dict[str, Any]) -> dict[str, Any]:
+    days = int(args.get("days", 7))
+    start = datetime.now(timezone.utc)
+    end = start + timedelta(days=days)
+    try:
+        data = await graph_get(
+            "/me/calendarView",
+            params={
+                "startDateTime": start.isoformat().replace("+00:00", "Z"),
+                "endDateTime": end.isoformat().replace("+00:00", "Z"),
+                "$orderby": "start/dateTime",
+                "$top": "50",
+                "$select": "id,subject,start,end,location,organizer,isOnlineMeeting,bodyPreview",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _text_result(f"Calendar fetch failed: {exc}")
+
+    items = []
+    for e in data.get("value", []):
+        items.append(
+            {
+                "id": e["id"],
+                "subject": e.get("subject", ""),
+                "start": (e.get("start") or {}).get("dateTime", ""),
+                "end": (e.get("end") or {}).get("dateTime", ""),
+                "tz": (e.get("start") or {}).get("timeZone", "UTC"),
+                "location": (e.get("location") or {}).get("displayName", ""),
+                "organizer": _addr(e.get("organizer")),
+                "online": bool(e.get("isOnlineMeeting")),
+                "preview": (e.get("bodyPreview", "") or "")[:200],
+            }
+        )
+    return _text_result(json.dumps(items, ensure_ascii=False, indent=2))
+
+
+@tool(
+    "create_event",
+    "Create a calendar event. 'start' and 'end' are ISO 8601 "
+    "(e.g. 2026-04-20T15:00:00). 'tz' is an IANA or Windows timezone "
+    "name, defaults to UTC.",
+    {"subject": str, "start": str, "end": str, "tz": str, "body": str},
+)
+async def create_event(args: dict[str, Any]) -> dict[str, Any]:
+    tz = str(args.get("tz") or "UTC")
+    event: dict[str, Any] = {
+        "subject": str(args["subject"]),
+        "start": {"dateTime": str(args["start"]), "timeZone": tz},
+        "end": {"dateTime": str(args["end"]), "timeZone": tz},
+    }
+    if args.get("body"):
+        event["body"] = {"contentType": "text", "content": str(args["body"])}
+    try:
+        r = await graph_post("/me/events", event)
+    except Exception as exc:  # noqa: BLE001
+        return _text_result(f"Failed to create event: {exc}")
+    return _text_result(f"Created event '{r.get('subject','')}' (id={r.get('id','')})")
+
+
+# --------------------------------------------------------------------------- #
+# Local task store
 # --------------------------------------------------------------------------- #
 
 
@@ -184,14 +239,13 @@ def _now_iso() -> str:
 
 @tool(
     "add_task",
-    "Add a new task to the user's todo list. 'due' and 'notes' are optional.",
+    "Add a new task to the user's local todo list. 'due' and 'notes' are optional.",
     {"title": str, "due": str, "notes": str},
 )
 async def add_task(args: dict[str, Any]) -> dict[str, Any]:
     title = str(args.get("title", "")).strip()
     if not title:
         return _text_result("A non-empty 'title' is required.")
-
     tasks = _load_tasks()
     new_id = max((t["id"] for t in tasks), default=0) + 1
     task = {
@@ -220,11 +274,7 @@ async def list_tasks(args: dict[str, Any]) -> dict[str, Any]:
     return _text_result(json.dumps(tasks, ensure_ascii=False, indent=2))
 
 
-@tool(
-    "complete_task",
-    "Mark a task as completed by its id.",
-    {"id": int},
-)
+@tool("complete_task", "Mark a task as completed by its id.", {"id": int})
 async def complete_task(args: dict[str, Any]) -> dict[str, Any]:
     task_id = int(args["id"])
     tasks = _load_tasks()
@@ -237,11 +287,7 @@ async def complete_task(args: dict[str, Any]) -> dict[str, Any]:
     return _text_result(f"No task with id {task_id}")
 
 
-@tool(
-    "delete_task",
-    "Delete a task by its id.",
-    {"id": int},
-)
+@tool("delete_task", "Delete a task by its id.", {"id": int})
 async def delete_task(args: dict[str, Any]) -> dict[str, Any]:
     task_id = int(args["id"])
     tasks = _load_tasks()
@@ -258,8 +304,14 @@ async def delete_task(args: dict[str, Any]) -> dict[str, Any]:
 
 
 ALL_TOOLS = [
+    # mail
     list_recent_emails,
     read_email,
+    mark_email_read,
+    # calendar
+    list_upcoming_events,
+    create_event,
+    # tasks
     add_task,
     list_tasks,
     complete_task,
